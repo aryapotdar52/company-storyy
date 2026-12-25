@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Company story</title>
+<link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600&family=Source+Serif+4:wght@600&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#14263f;--soft:#56657a;--paper:#fff;--line:#d9e0e8;--blue:#2457a6;--green:#1d7a52;--red:#b3362d;--amber:#fff4d6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.55 "Source Sans 3",system-ui,sans-serif;overflow-wrap:anywhere}
+main{max-width:760px;margin:auto;padding:24px 18px 64px}
+h1,h2,h3{font-family:"Source Serif 4",Georgia,serif;line-height:1.2;margin:0}
+h1{font-size:clamp(28px,7vw,44px)}
+h2{font-size:24px;margin:48px 0 12px;padding-bottom:8px;border-bottom:2px solid var(--ink)}
+.lead{font-size:20px}
+.row{display:grid;grid-template-columns:68px 1fr;gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}
+.stat{border-top:4px solid var(--blue);background:#f3f6fa;padding:12px 14px}
+.stat b{display:block;font:600 30px/1.2 "Source Serif 4",Georgia,serif}
+.bar{height:14px;background:var(--blue);min-width:3px;margin:2px 0 8px;border-radius:0 3px 3px 0}
+.bar.profit{background:var(--green)}
+.bar.loss{background:var(--red)}
+.small{font-size:15px;color:var(--soft)}
+.note{background:var(--amber);padding:12px 14px;margin:8px 0}
+ul{margin:6px 0;padding-left:18px}
+.open{margin-top:40px}
+input{max-width:100%;font:inherit}
+</style>
+</head>
+<body>
+<main>
+  <div id="story" aria-live="polite"><p>Reading the filings…</p></div>
+  <div class="open">
+    <label for="file"><b>Open another filings file (.json)</b></label><br>
+    <input type="file" id="file" accept=".json,application/json">
+  </div>
+</main>
+
+<script src="app.js"></script>
+<script>
+const story = document.getElementById("story");
+
+// Make an element. textContent keeps text from a file safe.
+function add(parent, tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  if (cls) el.className = cls;
+  parent.appendChild(el);
+  return el;
+}
+
+function money(n) {
+  const a = Math.abs(n), sign = n < 0 ? "-" : "";
+  const big = a >= 1e7;
+  return sign + "₹" + (a / (big ? 1e7 : 1e5)).toLocaleString("en-IN", { maximumFractionDigits: 2 }) + (big ? " crore" : " lakh");
+}
+
+// April to March: July 2016 belongs to 2016-17
+function filingYear(date) {
+  const y = Number(String(date).slice(0, 4)), m = Number(String(date).slice(5, 7));
+  return y && m ? yearName(m >= 4 ? y : y - 1) : "Date unknown";
+}
+
+function sentence(f) {
+  switch (f.form) {
+    case "Incorporation": return `Company started. Directors: ${[].concat(f.directors || []).join(", ") || "not listed"}.`;
+    case "Annual return": return `Annual return filed. Shareholders: ${f.shareholders ?? "not listed"}.`;
+    case "Share allotment": return `Raised ${money(f.raised_inr || 0)} by issuing new shares.`;
+    case "Loan registered": return `Loan of ${money(f.amount_inr || 0)} from ${f.lender} registered.`;
+    case "Loan repaid": return `Loan of ${money(f.amount_inr || 0)} from ${f.lender} shown as repaid.`;
+    case "Director joined": return `${f.name} joined as director.`;
+    case "Director left": return `${f.name} left as director.`;
+    default: return `${f.form || "Unknown form"} filed.`;
+  }
+}
+
+function show({ company, filings, years, problems }) {
+  story.textContent = "";
+  add(story, "h1", company);
+
+  const known = years.filter((y) => y.revenue !== null);
+  if (known.length) {
+    const first = known[0], last = known.at(-1);
+    const losses = known.filter((y) => y.profit < 0).length;
+    add(story, "p", `Sales were ${money(first.revenue)} in ${first.year} and ${money(last.revenue)} in ${last.year}. ` +
+      `In ${last.year} it ${last.profit < 0 ? "lost" : "made a profit of"} ${money(Math.abs(last.profit))}. ` +
+      `Loss-making years on record: ${losses}.`, "lead");
+  } else {
+    add(story, "p", "This file has no readable accounts, so there are no sales or profit figures.", "lead");
+  }
+
+  if (known.length) {
+    const last = known.at(-1);
+    const box = add(story, "div", "", "stats");
+    const stat = (label, value) => {
+      const d = add(box, "div", "", "stat");
+      add(d, "span", label);
+      add(d, "b", value);
+    };
+    stat(`Sales, ${last.year}`, money(last.revenue));
+    stat(`${last.profit < 0 ? "Loss" : "Profit"}, ${last.year}`, money(Math.abs(last.profit)));
+    stat("Things to check", problems.length);
+  }
+
+  // Warnings that change how you read the figures come first
+  const serious = (p) => /looks like crores|repaid|No accounts|filed again|Skipped/.test(p);
+  add(story, "h2", "Check these first");
+  if (!problems.length) add(story, "p", "Our checks found no problems.");
+  for (const p of problems.filter(serious)) add(story, "p", p, "note");
+  const others = problems.filter((p) => !serious(p));
+  if (others.length) {
+    const more = add(story, "details");
+    add(more, "summary", `${others.length} smaller points`);
+    others.forEach((p) => add(more, "p", p, "small"));
+  }
+
+  if (known.length) {
+    add(story, "h2", "Sales and profit");
+    add(story, "p", "Compare each colour from year to year. Sales and profit bars use different scales.", "small");
+    const maxSales = Math.max(...known.map((y) => y.revenue), 1);
+    const maxProfit = Math.max(...known.map((y) => Math.abs(y.profit)), 1);
+    for (const y of years) {
+      const row = add(story, "div", "", "row");
+      add(row, "b", y.year);
+      const cell = add(row, "div");
+      if (y.revenue === null) { add(cell, "span", "No accounts in this file", "small"); continue; }
+      add(cell, "div", `Sales ${money(y.revenue)}`);
+      add(cell, "div", "", "bar").style.width = Math.max(0, y.revenue / maxSales * 100) + "%";
+      add(cell, "div", `${y.profit < 0 ? "Loss" : "Profit"} ${money(Math.abs(y.profit))}`);
+      add(cell, "div", "", "bar " + (y.profit < 0 ? "loss" : "profit")).style.width = Math.abs(y.profit) / maxProfit * 100 + "%";
+      if (y.corrected) add(cell, "div", "Corrected by us: the unit looked wrong.", "small");
+      if (y.earlier) add(cell, "div", `Revised. Earlier filing: sales ${money(y.earlier.revenue)}, profit ${money(y.earlier.profit)}.`, "small");
+    }
+  }
+
+  add(story, "h2", "What happened, year by year");
+  add(story, "p", "Events are placed by the date they were filed.", "small");
+  const events = {};
+  for (const f of filings.filter((f) => f.form !== "Accounts")) {
+    (events[filingYear(f.filed)] ||= []).push(sentence(f));
+  }
+  for (const year of Object.keys(events).sort()) {
+    const row = add(story, "div", "", "row");
+    add(row, "b", year);
+    const list = add(row, "ul");
+    events[year].forEach((t) => add(list, "li", t));
+  }
+}
+
+function fail(message) {
+  story.textContent = "";
+  add(story, "h1", "We couldn’t show this story");
+  add(story, "p", message);
+  add(story, "p", "Choose a filings .json file below.");
+}
+
+document.getElementById("file").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try { show(cleanData(JSON.parse(await file.text()))); }
+  catch (err) { fail(err instanceof SyntaxError ? "This file is empty or is not valid JSON." : err.message); }
+});
+
+loadData().then(show).catch(() => fail("The filings didn’t load."));
+</script>
+</body>
+</html>
