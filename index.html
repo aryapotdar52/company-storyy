@@ -14,8 +14,11 @@ h1,h2,h3{font-family:"Source Serif 4",Georgia,serif;line-height:1.2;margin:0}
 h1{font-size:clamp(28px,7vw,44px)}
 h2{font-size:24px;margin:48px 0 12px;padding-bottom:8px;border-bottom:2px solid var(--ink)}
 .lead{font-size:20px}
-.row{display:grid;grid-template-columns:68px 1fr;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
-.bar{height:10px;background:var(--blue);min-width:2px;margin-bottom:4px}
+.row{display:grid;grid-template-columns:68px 1fr;gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}
+.stat{border-top:4px solid var(--blue);background:#f3f6fa;padding:12px 14px}
+.stat b{display:block;font:600 30px/1.2 "Source Serif 4",Georgia,serif}
+.bar{height:14px;background:var(--blue);min-width:3px;margin:2px 0 8px;border-radius:0 3px 3px 0}
 .bar.profit{background:var(--green)}
 .bar.loss{background:var(--red)}
 .small{font-size:15px;color:var(--soft)}
@@ -34,7 +37,113 @@ input{max-width:100%;font:inherit}
   </div>
 </main>
 
-<script src="app.js"></script>
+<script>
+// The "brain": takes messy filings and returns clean data + a list of problems.
+const TO_RUPEES = { rupees: 1, lakhs: 100000, crores: 10000000 };
+
+// "29/10/2019" -> "2019-10-29"
+function fixDate(text) {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(text || "");
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : text;
+}
+
+// "2019-20" -> 2019
+const startYear = (fy) => Number(fy.slice(0, 4));
+const yearName = (y) => `${y}-${String((y + 1) % 100).padStart(2, "0")}`;
+
+// "2019-2020" -> "2019-20", so both spellings mean the same year
+function fixYear(text) {
+  const m = /^(\d{4})-(?:\d{2})?(\d{2})$/.exec(String(text || "").trim());
+  return m ? `${m[1]}-${m[2]}` : text;
+}
+
+function cleanData(data) {
+  if (!data || !Array.isArray(data.filings) || data.filings.length === 0) {
+    throw new Error("No filings found in this file.");
+  }
+  const problems = [];
+
+  // 1. Fix dates, then remove exact copies
+  const seen = new Set();
+  const filings = [];
+  for (const raw of data.filings) {
+    const f = { ...raw, filed: fixDate(raw.filed), financial_year: fixYear(raw.financial_year) };
+    const key = JSON.stringify(f, Object.keys(f).sort());
+    if (seen.has(key)) problems.push(`Filing ${f.id} appears twice. Counted once.`);
+    else { seen.add(key); filings.push(f); }
+  }
+  filings.sort((a, b) => String(a.filed).localeCompare(String(b.filed)));
+
+  // 2. One set of accounts per year (the later filing wins), in rupees
+  const byYear = {};
+  for (const f of filings.filter((f) => f.form === "Accounts")) {
+    const unit = TO_RUPEES[f.unit];
+    if (!unit || !f.financial_year || typeof f.revenue !== "number" || typeof f.profit !== "number") {
+      problems.push(`Filing ${f.id} has missing or unreadable figures. Skipped.`);
+      continue;
+    }
+    const year = f.financial_year;
+    const entry = { year, revenue: Math.round(f.revenue * unit), profit: Math.round(f.profit * unit), unit: f.unit, id: f.id };
+    if (byYear[year]) {
+      entry.earlier = byYear[year];
+      problems.push(`${year} accounts were filed again. The later filing is used.`);
+    }
+    byYear[year] = entry;
+  }
+  const accounts = Object.values(byYear).sort((a, b) => startYear(a.year) - startYear(b.year));
+
+  const units = [...new Set(Object.values(byYear).map((a) => a.unit))];
+  if (units.length > 1) problems.push(`Money is written in ${units.join(", ")}. We converted everything to rupees.`);
+
+  // 3. Wrong unit: "lakhs" that only make sense as crores
+  for (let i = 1; i < accounts.length; i++) {
+    const before = accounts[i - 1], now = accounts[i];
+    const asCrores = now.revenue * 100;
+    if (now.unit === "lakhs" && now.revenue < before.revenue / 20 &&
+        asCrores > before.revenue / 3 && asCrores < before.revenue * 3) {
+      now.revenue = asCrores;
+      now.profit *= 100;
+      now.corrected = true;
+      problems.push(`${now.year} is marked "lakhs" but looks like crores. We corrected it (our assumption).`);
+    }
+  }
+
+  // 4. Missing years stay empty (null), never zero
+  const years = [];
+  if (accounts.length) {
+    for (let y = startYear(accounts[0].year); y <= startYear(accounts.at(-1).year); y++) {
+      const found = byYear[yearName(y)];
+      if (!found) problems.push(`No accounts for ${yearName(y)} in this file.`);
+      years.push(found || { year: yearName(y), revenue: null, profit: null });
+    }
+  }
+
+  // 5. Annual returns not in the file
+  const returns = new Set(filings.filter((f) => f.form === "Annual return").map((f) => f.financial_year));
+  const noReturn = years.map((y) => y.year).filter((y) => !returns.has(y));
+  if (noReturn.length) problems.push(`No annual return in this file for: ${noReturn.join(", ")}.`);
+
+  // 6. A loan repaid before it was registered
+  for (const paid of filings.filter((f) => f.form === "Loan repaid")) {
+    const loan = filings.find((f) => f.form === "Loan registered" && f.lender === paid.lender && f.amount_inr === paid.amount_inr);
+    if (loan && paid.filed < loan.filed) {
+      problems.push(`Loan from ${paid.lender} shows as repaid (${paid.filed}) before it was registered (${loan.filed}). Please check.`);
+    }
+  }
+
+  return { company: data.company || "Unnamed company", filings, years, problems };
+}
+
+// Used by the web page
+async function loadData() {
+  const response = await fetch("filings.json");
+  if (!response.ok) throw new Error("Could not load filings.json");
+  return cleanData(await response.json());
+}
+
+// Lets us test on the laptop with Node
+if (typeof module !== "undefined") module.exports = { cleanData };
+</script>
 <script>
 const story = document.getElementById("story");
 
@@ -88,25 +197,48 @@ function show({ company, filings, years, problems }) {
   }
 
   if (known.length) {
+    const last = known.at(-1);
+    const box = add(story, "div", "", "stats");
+    const stat = (label, value) => {
+      const d = add(box, "div", "", "stat");
+      add(d, "span", label);
+      add(d, "b", value);
+    };
+    stat(`Sales, ${last.year}`, money(last.revenue));
+    stat(`${last.profit < 0 ? "Loss" : "Profit"}, ${last.year}`, money(Math.abs(last.profit)));
+    stat("Things to check", problems.length);
+  }
+
+  // Warnings that change how you read the figures come first
+  const serious = (p) => /looks like crores|repaid|No accounts|filed again|Skipped/.test(p);
+  add(story, "h2", "Check these first");
+  if (!problems.length) add(story, "p", "Our checks found no problems.");
+  for (const p of problems.filter(serious)) add(story, "p", p, "note");
+  const others = problems.filter((p) => !serious(p));
+  if (others.length) {
+    const more = add(story, "details");
+    add(more, "summary", `${others.length} smaller points`);
+    others.forEach((p) => add(more, "p", p, "small"));
+  }
+
+  if (known.length) {
     add(story, "h2", "Sales and profit");
-    add(story, "p", "Blue is sales. Green is profit, red is loss. All bars use the same scale.", "small");
-    const max = Math.max(...known.map((y) => Math.max(y.revenue, Math.abs(y.profit))), 1);
+    add(story, "p", "Compare each colour from year to year. Sales and profit bars use different scales.", "small");
+    const maxSales = Math.max(...known.map((y) => y.revenue), 1);
+    const maxProfit = Math.max(...known.map((y) => Math.abs(y.profit)), 1);
     for (const y of years) {
       const row = add(story, "div", "", "row");
       add(row, "b", y.year);
       const cell = add(row, "div");
       if (y.revenue === null) { add(cell, "span", "No accounts in this file", "small"); continue; }
-      add(cell, "div", "", "bar").style.width = Math.max(0, y.revenue / max * 100) + "%";
-      add(cell, "div", "", "bar " + (y.profit < 0 ? "loss" : "profit")).style.width = Math.abs(y.profit) / max * 100 + "%";
-      add(cell, "div", `Sales ${money(y.revenue)}. ${y.profit < 0 ? "Loss" : "Profit"} ${money(Math.abs(y.profit))}.`);
+      add(cell, "div", `Sales ${money(y.revenue)}`);
+      add(cell, "div", "", "bar").style.width = Math.max(0, y.revenue / maxSales * 100) + "%";
+      add(cell, "div", `${y.profit < 0 ? "Loss" : "Profit"} ${money(Math.abs(y.profit))}`);
+      add(cell, "div", "", "bar " + (y.profit < 0 ? "loss" : "profit")).style.width = Math.abs(y.profit) / maxProfit * 100 + "%";
       if (y.corrected) add(cell, "div", "Corrected by us: the unit looked wrong.", "small");
       if (y.earlier) add(cell, "div", `Revised. Earlier filing: sales ${money(y.earlier.revenue)}, profit ${money(y.earlier.profit)}.`, "small");
     }
   }
-
-  add(story, "h2", "Check these before you rely on the figures");
-  if (!problems.length) add(story, "p", "Our checks found no problems.");
-  for (const p of problems) add(story, "p", p, "note");
 
   add(story, "h2", "What happened, year by year");
   add(story, "p", "Events are placed by the date they were filed.", "small");
